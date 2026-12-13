@@ -25,14 +25,19 @@ type MultiService[U comparable] struct {
 	access    sync.RWMutex
 	methodMap map[U]*Method
 	handler   shadowsocks.Handler
-	udpNat    *udpnat.Service[netip.AddrPort]
+	udpNat    *udpnat.Service[udpSessionKey[U]]
+}
+
+type udpSessionKey[U comparable] struct {
+	source netip.AddrPort
+	user   U
 }
 
 func NewMultiService[U comparable](method string, udpTimeout int64, handler shadowsocks.Handler) (*MultiService[U], error) {
 	s := &MultiService[U]{
 		name:    method,
 		handler: handler,
-		udpNat:  udpnat.New[netip.AddrPort](udpTimeout, handler),
+		udpNat:  udpnat.New[udpSessionKey[U]](udpTimeout, handler),
 	}
 	return s, nil
 }
@@ -205,7 +210,8 @@ func (s *MultiService[U]) newPacket(ctx context.Context, conn N.PacketConn, buff
 
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
-	s.udpNat.NewPacket(auth.ContextWithUser(ctx, user), metadata.Source.AddrPort(), buffer, metadata, func(natConn N.PacketConn) N.PacketWriter {
+	sessionKey := udpSessionKey[U]{source: metadata.Source.AddrPort(), user: user}
+	s.udpNat.NewPacket(auth.ContextWithUser(ctx, user), sessionKey, buffer, metadata, func(natConn N.PacketConn) N.PacketWriter {
 		return &serverPacketWriter{method, conn, natConn}
 	})
 	return nil
