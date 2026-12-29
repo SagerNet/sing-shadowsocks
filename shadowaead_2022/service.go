@@ -232,19 +232,29 @@ func (s *Service) newConnection(ctx context.Context, conn net.Conn, metadata M.M
 		return ErrNoPadding
 	}
 
-	protocolConn := &serverConn{
+	protocolConn := newServerConn(&serverConn{
 		Service:     s,
 		Conn:        conn,
 		uPSK:        s.psk,
 		headerType:  headerType,
+		reader:      reader,
 		requestSalt: requestSalt,
-	}
-
-	protocolConn.reader = reader
+	})
 
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
 	return s.handler.NewConnection(ctx, protocolConn, metadata)
+}
+
+func newServerConn(conn *serverConn) net.Conn {
+	writer, _ := N.UnwrapCountWriter(conn.Conn, nil)
+	if closer, isWriteCloser := N.UnwrapWriter(writer).(N.WriteCloser); isWriteCloser {
+		return &serverConnWithCloseWrite{
+			serverConn: conn,
+			closer:     closer,
+		}
+	}
+	return conn
 }
 
 type serverConn struct {
@@ -259,6 +269,9 @@ type serverConn struct {
 }
 
 func (c *serverConn) writeResponse(payload []byte) (n int, err error) {
+	if len(payload) == 0 {
+		return 0, nil
+	}
 	salt := buf.NewSize(c.keySaltLength)
 	salt.WriteRandom(salt.FreeLen())
 
@@ -293,26 +306,24 @@ func (c *serverConn) writeResponse(payload []byte) (n int, err error) {
 
 	writer.WriteChunk(header, headerFixedChunk.Bytes())
 	headerFixedChunk.Release()
-	c.requestSalt = nil
 
-	if payloadLen > 0 {
-		writer.WriteChunk(header, payload[:payloadLen])
-	}
+	writer.WriteChunk(header, payload[:payloadLen])
 
 	err = writer.BufferedWriter(header.Len()).Flush()
 	if err != nil {
 		return
 	}
+	c.requestSalt = nil
 
 	switch headerType {
 	case HeaderTypeServer:
+		c.writer = writer
 		if payloadLen < len(payload) {
 			_, err = writer.Write(payload[payloadLen:])
 			if err != nil {
 				return
 			}
 		}
-		c.writer = writer
 		// case HeaderTypeServerEncrypted:
 		//	encryptedWriter := NewTLSEncryptedStreamWriter(writer)
 		//	if payloadLen < len(payload) {
@@ -333,43 +344,40 @@ func (c *serverConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *serverConn) Write(p []byte) (n int, err error) {
-	if c.writer != nil {
-		return c.writer.Write(p)
+	if len(p) == 0 {
+		return 0, nil
 	}
 	c.access.Lock()
+	defer c.access.Unlock()
 	if c.writer != nil {
-		c.access.Unlock()
 		return c.writer.Write(p)
 	}
-	defer c.access.Unlock()
 	return c.writeResponse(p)
 }
 
 func (c *serverConn) WriteVectorised(buffers []*buf.Buffer) error {
-	if c.writer != nil {
-		return c.writer.WriteVectorised(buffers)
-	}
 	c.access.Lock()
+	defer c.access.Unlock()
 	if c.writer != nil {
-		c.access.Unlock()
 		return c.writer.WriteVectorised(buffers)
 	}
-	defer c.access.Unlock()
+	for len(buffers) > 0 && buffers[0].IsEmpty() {
+		buffers[0].Release()
+		buffers = buffers[1:]
+	}
+	if len(buffers) == 0 {
+		return nil
+	}
 	_, err := c.writeResponse(buffers[0].Bytes())
 	if err != nil {
 		buf.ReleaseMulti(buffers)
 		return err
 	}
 	buffers[0].Release()
+	if len(buffers) == 1 {
+		return nil
+	}
 	return c.writer.WriteVectorised(buffers[1:])
-}
-
-func (c *serverConn) Close() error {
-	return common.Close(
-		c.Conn,
-		common.PtrOrNil(c.reader),
-		common.PtrOrNil(c.writer),
-	)
 }
 
 func (c *serverConn) NeedAdditionalReadDeadline() bool {
@@ -378,6 +386,17 @@ func (c *serverConn) NeedAdditionalReadDeadline() bool {
 
 func (c *serverConn) Upstream() any {
 	return c.Conn
+}
+
+type serverConnWithCloseWrite struct {
+	*serverConn
+	closer N.WriteCloser
+}
+
+func (c *serverConnWithCloseWrite) CloseWrite() error {
+	c.access.Lock()
+	defer c.access.Unlock()
+	return c.closer.CloseWrite()
 }
 
 func (s *Service) WriteIsThreadUnsafe() {

@@ -244,15 +244,15 @@ func (s *MultiService[U]) NewConnection0(ctx context.Context, conn net.Conn, met
 		return ErrNoPadding
 	}
 
-	protocolConn := &serverConn{
+	protocolConn := newServerConn(&serverConn{
 		Service:     s.Service,
 		Conn:        conn,
 		uPSK:        uPSK,
 		headerType:  headerType,
+		reader:      reader,
 		requestSalt: requestSalt,
-	}
+	})
 
-	protocolConn.reader = reader
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
 	return s.handler.NewConnection(auth.ContextWithUser(ctx, user), protocolConn, metadata)

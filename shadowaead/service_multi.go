@@ -141,11 +141,11 @@ func (s *MultiService[U]) newConnection(ctx context.Context, conn net.Conn, meta
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
 
-	return s.handler.NewConnection(auth.ContextWithUser(ctx, user), &serverConn{
+	return s.handler.NewConnection(auth.ContextWithUser(ctx, user), newServerConn(&serverConn{
 		Method: method,
 		Conn:   conn,
 		reader: reader,
-	}, metadata)
+	}), metadata)
 }
 
 func (s *MultiService[U]) WriteIsThreadUnsafe() {

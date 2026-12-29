@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -198,28 +199,49 @@ func (m *Method) DialConn(conn net.Conn, destination M.Socksaddr) (net.Conn, err
 		Conn:        conn,
 		destination: destination,
 	}
-	return shadowsocksConn, shadowsocksConn.writeRequest(nil)
+	err := shadowsocksConn.writeRequest(nil)
+	if err != nil {
+		return nil, err
+	}
+	return newClientConn(shadowsocksConn, false), nil
 }
 
 func (m *Method) DialEarlyConn(conn net.Conn, destination M.Socksaddr) net.Conn {
-	return &clientConn{
+	return newClientConn(&clientConn{
 		Method:      m,
 		Conn:        conn,
 		destination: destination,
-	}
+	}, true)
 }
 
 func (m *Method) DialPacketConn(conn net.Conn) N.NetPacketConn {
 	return &clientPacketConn{m, conn, m.newUDPSession()}
 }
 
+func newClientConn(conn *clientConn, early bool) net.Conn {
+	writer, _ := N.UnwrapCountWriter(conn.Conn, nil)
+	writer = N.UnwrapWriter(writer)
+	if _, isWriteCloser := writer.(N.WriteCloser); isWriteCloser {
+		return &clientConnWithCloseWrite{clientConn: conn}
+	}
+	if early {
+		if _, isWriterWithUpstream := writer.(N.WriterWithUpstream); isWriterWithUpstream {
+			return &clientConnWithCloseWrite{clientConn: conn}
+		}
+	}
+	return conn
+}
+
 type clientConn struct {
 	*Method
 	net.Conn
-	destination M.Socksaddr
-	requestSalt []byte
-	reader      *shadowaead.Reader
-	writer      *shadowaead.Writer
+	access         sync.Mutex
+	saltAccess     sync.Mutex
+	destination    M.Socksaddr
+	requestSalt    []byte
+	reader         *shadowaead.Reader
+	writer         *shadowaead.Writer
+	requestWritten uint32
 }
 
 func (m *Method) time() time.Time {
@@ -315,19 +337,22 @@ func (c *clientConn) writeRequest(payload []byte) error {
 	writer.WriteChunk(header, variableLengthBuffer.Bytes())
 	variableLengthBuffer.Release()
 
+	c.saltAccess.Lock()
+	c.requestSalt = salt
+	c.saltAccess.Unlock()
+
 	err = writer.BufferedWriter(header.Len()).Flush()
 	if err != nil {
 		return E.Cause(err, "client handshake")
 	}
+	c.writer = writer
+	atomic.StoreUint32(&c.requestWritten, 1)
 	if payloadLen < len(payload) {
 		_, err = writer.Write(payload[payloadLen:])
 		if err != nil {
 			return err
 		}
 	}
-
-	c.requestSalt = salt
-	c.writer = writer
 	return nil
 }
 
@@ -388,10 +413,14 @@ func (c *clientConn) readResponse() error {
 		return err
 	}
 
-	if !bytes.Equal(requestSalt.Bytes(), c.requestSalt) {
+	c.saltAccess.Lock()
+	expectedSalt := c.requestSalt
+	c.requestSalt = nil
+	c.saltAccess.Unlock()
+
+	if !bytes.Equal(requestSalt.Bytes(), expectedSalt) {
 		return ErrBadRequestSalt
 	}
-	c.requestSalt = nil
 
 	var length uint16
 	err = binary.Read(reader, binary.BigEndian, &length)
@@ -424,6 +453,8 @@ func (c *clientConn) WriteTo(w io.Writer) (n int64, err error) {
 }
 
 func (c *clientConn) Write(p []byte) (n int, err error) {
+	c.access.Lock()
+	defer c.access.Unlock()
 	if c.writer == nil {
 		err = c.writeRequest(p)
 		if err == nil {
@@ -437,8 +468,17 @@ func (c *clientConn) Write(p []byte) (n int, err error) {
 var _ N.VectorisedWriter = (*clientConn)(nil)
 
 func (c *clientConn) WriteVectorised(buffers []*buf.Buffer) error {
+	c.access.Lock()
+	defer c.access.Unlock()
 	if c.writer != nil {
 		return c.writer.WriteVectorised(buffers)
+	}
+	for len(buffers) > 0 && buffers[0].IsEmpty() {
+		buffers[0].Release()
+		buffers = buffers[1:]
+	}
+	if len(buffers) == 0 {
+		return c.writeRequest(nil)
 	}
 	err := c.writeRequest(buffers[0].Bytes())
 	if err != nil {
@@ -446,11 +486,14 @@ func (c *clientConn) WriteVectorised(buffers []*buf.Buffer) error {
 		return err
 	}
 	buffers[0].Release()
+	if len(buffers) == 1 {
+		return nil
+	}
 	return c.writer.WriteVectorised(buffers[1:])
 }
 
 func (c *clientConn) NeedHandshake() bool {
-	return c.writer == nil
+	return atomic.LoadUint32(&c.requestWritten) == 0
 }
 
 func (c *clientConn) NeedAdditionalReadDeadline() bool {
@@ -461,12 +504,24 @@ func (c *clientConn) Upstream() any {
 	return c.Conn
 }
 
-func (c *clientConn) Close() error {
-	return common.Close(
-		c.Conn,
-		common.PtrOrNil(c.reader),
-		common.PtrOrNil(c.writer),
-	)
+type clientConnWithCloseWrite struct {
+	*clientConn
+}
+
+func (c *clientConnWithCloseWrite) CloseWrite() error {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.writer == nil {
+		err := c.writeRequest(nil)
+		if err != nil {
+			return err
+		}
+	}
+	writer, _ := N.UnwrapCountWriter(c.Conn, nil)
+	if closer, isWriteCloser := N.UnwrapWriter(writer).(N.WriteCloser); isWriteCloser {
+		return closer.CloseWrite()
+	}
+	return c.Conn.Close()
 }
 
 type clientPacketConn struct {
