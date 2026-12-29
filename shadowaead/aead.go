@@ -83,6 +83,9 @@ func (r *Reader) WriteTo(writer io.Writer) (n int64, err error) {
 		}
 		_, err = io.ReadFull(r.upstream, r.buffer[:end])
 		if err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
 			return
 		}
 		_, err = r.cipher.Open(r.buffer[:0], r.nonce, r.buffer[:end], nil)
@@ -116,6 +119,9 @@ func (r *Reader) readInternal() (err error) {
 	}
 	_, err = io.ReadFull(r.upstream, r.buffer[:end])
 	if err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return err
 	}
 	_, err = r.cipher.Open(r.buffer[:0], r.nonce, r.buffer[:end], nil)
@@ -168,6 +174,9 @@ func (r *Reader) Read(b []byte) (n int, err error) {
 		data := b[:end]
 		_, err = io.ReadFull(r.upstream, data)
 		if err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
 			return 0, err
 		}
 		_, err = r.cipher.Open(b[:0], r.nonce, data, nil)
@@ -179,6 +188,9 @@ func (r *Reader) Read(b []byte) (n int, err error) {
 	} else {
 		_, err = io.ReadFull(r.upstream, r.buffer[:end])
 		if err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
 			return 0, err
 		}
 		_, err = r.cipher.Open(r.buffer[:0], r.nonce, r.buffer[:end], nil)
@@ -238,6 +250,9 @@ func (r *Reader) ReadWithLengthChunk(lengthChunk []byte) error {
 	}
 	_, err = io.ReadFull(r.upstream, r.buffer[:end])
 	if err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return err
 	}
 	_, err = r.cipher.Open(r.buffer[:0], r.nonce, r.buffer[:end], nil)
@@ -257,6 +272,9 @@ func (r *Reader) ReadWithLength(length uint16) error {
 	}
 	_, err := io.ReadFull(r.upstream, r.buffer[:end])
 	if err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return err
 	}
 	_, err = r.cipher.Open(r.buffer[:0], r.nonce, r.buffer[:end], nil)
@@ -382,6 +400,9 @@ func (w *Writer) WriteVectorised(buffers []*buf.Buffer) error {
 	var err error
 	for _, buffer := range buffers {
 		pLen := buffer.Len()
+		if pLen == 0 {
+			continue
+		}
 		if pLen > w.maxPacketSize {
 			_, err = w.Write(buffer.Bytes())
 			if err != nil {

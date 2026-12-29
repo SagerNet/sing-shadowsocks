@@ -91,15 +91,26 @@ func (s *Service) newConnection(ctx context.Context, conn net.Conn, metadata M.M
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
 
-	return s.handler.NewConnection(ctx, &serverConn{
+	return s.handler.NewConnection(ctx, newServerConn(&serverConn{
 		Method: s.Method,
 		Conn:   conn,
 		reader: reader,
-	}, metadata)
+	}), metadata)
 }
 
 func (s *Service) NewError(ctx context.Context, err error) {
 	s.handler.NewError(ctx, err)
+}
+
+func newServerConn(conn *serverConn) net.Conn {
+	writer, _ := N.UnwrapCountWriter(conn.Conn, nil)
+	if closer, isWriteCloser := N.UnwrapWriter(writer).(N.WriteCloser); isWriteCloser {
+		return &serverConnWithCloseWrite{
+			serverConn: conn,
+			closer:     closer,
+		}
+	}
+	return conn
 }
 
 type serverConn struct {
@@ -111,6 +122,9 @@ type serverConn struct {
 }
 
 func (c *serverConn) writeResponse(payload []byte) (n int, err error) {
+	if len(payload) == 0 {
+		return 0, nil
+	}
 	salt := buf.NewSize(c.keySaltLength)
 	salt.WriteRandom(c.keySaltLength)
 
@@ -130,11 +144,9 @@ func (c *serverConn) writeResponse(payload []byte) (n int, err error) {
 	salt.Release()
 
 	bufferedWriter := writer.BufferedWriter(header.Len())
-	if len(payload) > 0 {
-		n, err = bufferedWriter.Write(payload)
-		if err != nil {
-			return
-		}
+	n, err = bufferedWriter.Write(payload)
+	if err != nil {
+		return
 	}
 
 	err = bufferedWriter.Flush()
@@ -151,15 +163,14 @@ func (c *serverConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *serverConn) Write(p []byte) (n int, err error) {
-	if c.writer != nil {
-		return c.writer.Write(p)
+	if len(p) == 0 {
+		return 0, nil
 	}
 	c.access.Lock()
+	defer c.access.Unlock()
 	if c.writer != nil {
-		c.access.Unlock()
 		return c.writer.Write(p)
 	}
-	defer c.access.Unlock()
 	return c.writeResponse(p)
 }
 
@@ -177,6 +188,17 @@ func (c *serverConn) Upstream() any {
 
 func (c *serverConn) ReaderMTU() int {
 	return MaxPacketSize
+}
+
+type serverConnWithCloseWrite struct {
+	*serverConn
+	closer N.WriteCloser
+}
+
+func (c *serverConnWithCloseWrite) CloseWrite() error {
+	c.access.Lock()
+	defer c.access.Unlock()
+	return c.closer.CloseWrite()
 }
 
 func (c *Service) WriteIsThreadUnsafe() {

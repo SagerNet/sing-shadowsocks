@@ -6,6 +6,8 @@ import (
 	"crypto/sha1"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-shadowsocks"
 	"github.com/sagernet/sing/common"
@@ -93,27 +95,47 @@ func (m *Method) DialConn(conn net.Conn, destination M.Socksaddr) (net.Conn, err
 		Method:      m,
 		destination: destination,
 	}
-	return shadowsocksConn, shadowsocksConn.writeRequest(nil)
+	err := shadowsocksConn.writeRequest(nil)
+	if err != nil {
+		return nil, err
+	}
+	return newClientConn(shadowsocksConn, false), nil
 }
 
 func (m *Method) DialEarlyConn(conn net.Conn, destination M.Socksaddr) net.Conn {
-	return &clientConn{
+	return newClientConn(&clientConn{
 		Conn:        conn,
 		Method:      m,
 		destination: destination,
-	}
+	}, true)
 }
 
 func (m *Method) DialPacketConn(conn net.Conn) N.NetPacketConn {
 	return &clientPacketConn{m, conn}
 }
 
+func newClientConn(conn *clientConn, early bool) net.Conn {
+	writer, _ := N.UnwrapCountWriter(conn.Conn, nil)
+	writer = N.UnwrapWriter(writer)
+	if _, isWriteCloser := writer.(N.WriteCloser); isWriteCloser {
+		return &clientConnWithCloseWrite{clientConn: conn}
+	}
+	if early {
+		if _, isWriterWithUpstream := writer.(N.WriterWithUpstream); isWriterWithUpstream {
+			return &clientConnWithCloseWrite{clientConn: conn}
+		}
+	}
+	return conn
+}
+
 type clientConn struct {
 	net.Conn
 	*Method
-	destination M.Socksaddr
-	reader      *Reader
-	writer      *Writer
+	access         sync.Mutex
+	destination    M.Socksaddr
+	reader         *Reader
+	writer         *Writer
+	requestWritten uint32
 }
 
 func (c *clientConn) writeRequest(payload []byte) error {
@@ -157,6 +179,7 @@ func (c *clientConn) writeRequest(payload []byte) error {
 	}
 
 	c.writer = writer
+	atomic.StoreUint32(&c.requestWritten, 1)
 	return nil
 }
 
@@ -201,6 +224,8 @@ func (c *clientConn) WriteTo(w io.Writer) (n int64, err error) {
 }
 
 func (c *clientConn) Write(p []byte) (n int, err error) {
+	c.access.Lock()
+	defer c.access.Unlock()
 	if c.writer == nil {
 		err = c.writeRequest(p)
 		if err != nil {
@@ -212,7 +237,7 @@ func (c *clientConn) Write(p []byte) (n int, err error) {
 }
 
 func (c *clientConn) NeedHandshake() bool {
-	return c.writer == nil
+	return atomic.LoadUint32(&c.requestWritten) == 0
 }
 
 func (c *clientConn) NeedAdditionalReadDeadline() bool {
@@ -221,6 +246,26 @@ func (c *clientConn) NeedAdditionalReadDeadline() bool {
 
 func (c *clientConn) Upstream() any {
 	return c.Conn
+}
+
+type clientConnWithCloseWrite struct {
+	*clientConn
+}
+
+func (c *clientConnWithCloseWrite) CloseWrite() error {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.writer == nil {
+		err := c.writeRequest(nil)
+		if err != nil {
+			return err
+		}
+	}
+	writer, _ := N.UnwrapCountWriter(c.Conn, nil)
+	if closer, isWriteCloser := N.UnwrapWriter(writer).(N.WriteCloser); isWriteCloser {
+		return closer.CloseWrite()
+	}
+	return c.Conn.Close()
 }
 
 type clientPacketConn struct {

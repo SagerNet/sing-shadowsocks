@@ -4,6 +4,8 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -27,27 +29,45 @@ func (m *NoneMethod) Name() string {
 func (m *NoneMethod) DialConn(conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
 	shadowsocksConn := &noneConn{
 		Conn:        conn,
-		handshake:   true,
 		destination: destination,
 	}
-	return shadowsocksConn, shadowsocksConn.clientHandshake()
+	err := shadowsocksConn.clientHandshake()
+	if err != nil {
+		return nil, err
+	}
+	return newNoneConn(shadowsocksConn, false), nil
 }
 
 func (m *NoneMethod) DialEarlyConn(conn net.Conn, destination M.Socksaddr) net.Conn {
-	return &noneConn{
+	return newNoneConn(&noneConn{
 		Conn:        conn,
 		destination: destination,
-	}
+	}, true)
 }
 
 func (m *NoneMethod) DialPacketConn(conn net.Conn) N.NetPacketConn {
 	return &nonePacketConn{conn}
 }
 
+func newNoneConn(conn *noneConn, early bool) net.Conn {
+	writer, _ := N.UnwrapCountWriter(conn.Conn, nil)
+	writer = N.UnwrapWriter(writer)
+	if _, isWriteCloser := writer.(N.WriteCloser); isWriteCloser {
+		return &noneConnWithCloseWrite{noneConn: conn}
+	}
+	if early {
+		if _, isWriterWithUpstream := writer.(N.WriterWithUpstream); isWriterWithUpstream {
+			return &noneConnWithCloseWrite{noneConn: conn}
+		}
+	}
+	return conn
+}
+
 type noneConn struct {
 	net.Conn
 
-	handshake   bool
+	access      sync.Mutex
+	handshake   uint32
 	destination M.Socksaddr
 }
 
@@ -56,25 +76,30 @@ func (c *noneConn) clientHandshake() error {
 	if err != nil {
 		return err
 	}
-	c.handshake = true
+	atomic.StoreUint32(&c.handshake, 1)
 	return nil
 }
 
 func (c *noneConn) Write(b []byte) (n int, err error) {
-	if c.handshake {
-		return c.Conn.Write(b)
+	c.access.Lock()
+	defer c.access.Unlock()
+	if atomic.LoadUint32(&c.handshake) == 0 {
+		err = c.clientHandshake()
+		if err != nil {
+			return
+		}
+		if len(b) == 0 {
+			return 0, nil
+		}
 	}
-	err = M.SocksaddrSerializer.WriteAddrPort(c.Conn, c.destination)
-	if err != nil {
-		return
-	}
-	c.handshake = true
 	return c.Conn.Write(b)
 }
 
 func (c *noneConn) WriteBuffer(buffer *buf.Buffer) error {
 	defer buffer.Release()
-	if c.handshake {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if atomic.LoadUint32(&c.handshake) == 1 {
 		return common.Error(c.Conn.Write(buffer.Bytes()))
 	}
 
@@ -83,12 +108,20 @@ func (c *noneConn) WriteBuffer(buffer *buf.Buffer) error {
 	if err != nil {
 		return err
 	}
-	c.handshake = true
-	return common.Error(c.Conn.Write(buffer.Bytes()))
+	_, err = c.Conn.Write(buffer.Bytes())
+	if err != nil {
+		return err
+	}
+	atomic.StoreUint32(&c.handshake, 1)
+	return nil
+}
+
+func (c *noneConn) NeedHandshake() bool {
+	return atomic.LoadUint32(&c.handshake) == 0
 }
 
 func (c *noneConn) FrontHeadroom() int {
-	if !c.handshake {
+	if atomic.LoadUint32(&c.handshake) == 0 {
 		return M.SocksaddrSerializer.AddrPortLen(c.destination)
 	}
 	return 0
@@ -107,7 +140,27 @@ func (c *noneConn) ReaderReplaceable() bool {
 }
 
 func (c *noneConn) WriterReplaceable() bool {
-	return c.handshake
+	return atomic.LoadUint32(&c.handshake) == 1
+}
+
+type noneConnWithCloseWrite struct {
+	*noneConn
+}
+
+func (c *noneConnWithCloseWrite) CloseWrite() error {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if atomic.LoadUint32(&c.handshake) == 0 {
+		err := c.clientHandshake()
+		if err != nil {
+			return err
+		}
+	}
+	writer, _ := N.UnwrapCountWriter(c.Conn, nil)
+	if closer, isWriteCloser := N.UnwrapWriter(writer).(N.WriteCloser); isWriteCloser {
+		return closer.CloseWrite()
+	}
+	return c.Conn.Close()
 }
 
 type nonePacketConn struct {
